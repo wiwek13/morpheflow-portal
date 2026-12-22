@@ -140,8 +140,10 @@ def convert_config(
             table["inclusive-patches"] = True
 
         opts = entry.get("patch_options") or entry.get("options") or {}
-        if isinstance(opts, dict) and opts:
-            table["patcher-args"] = _format_patcher_args(opts)
+        p_args = _format_patcher_args(opts) if isinstance(opts, dict) and opts else ""
+        if "--continue-on-error" not in p_args:
+            p_args = f"--continue-on-error {p_args}".strip()
+        table["patcher-args"] = p_args
 
         if entry.get("clone_package"):
             table["patched-pkg-name"] = str(entry["clone_package"]).strip()

@@ -26,10 +26,6 @@ packages:
     package_name: Reddit
     repos:
       - https://github.com/MorpheApp/morphe-patches
-      - https://github.com/Alastor-Kaneki/Morphe-Patches
-      - https://github.com/jkennethcarino/adobo
-      - https://github.com/Mubelotix/my-morphe-patches
-      - https://github.com/Santodan/santodan-patches
 
   - package: com.android.chrome
     package_name: Chrome
