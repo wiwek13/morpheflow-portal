@@ -102,28 +102,51 @@ jobs:
       - name: Prepare signing identity for rvb engine
         run: |
           mkdir -p temp/signing
-          PASS="${SYNCED_KEYSTORE_PASS:-morpheflow2026}"
-          ALIAS="${SYNCED_KEYSTORE_ALIAS:-morpheflow}"
+          PASS="${SYNCED_KEYSTORE_PASS:-${MORPHEFLOW_KEYSTORE_PASSWORD:-}}"
+          ALIAS="${SYNCED_KEYSTORE_ALIAS:-${MORPHEFLOW_KEYSTORE_ALIAS:-}}"
           JKS="temp/signing/morpheflow.keystore"
           P12="temp/signing/morpheflow.p12"
 
+          SRC_KS=""
           if [ -n "${SYNCED_KEYSTORE_PATH-}" ] && [ -f "$SYNCED_KEYSTORE_PATH" ]; then
-            if [[ "$SYNCED_KEYSTORE_PATH" == *.p12 || "$SYNCED_KEYSTORE_PATH" == *.pfx ]]; then
-              cp "$SYNCED_KEYSTORE_PATH" "$P12"
-              keytool -importkeystore -srckeystore "$P12" -srcstoretype PKCS12 -srcstorepass "$PASS" \
-                -destkeystore "$JKS" -deststoretype JKS -deststorepass "$PASS" -noprompt || cp "$P12" "$JKS"
-            else
-              cp "$SYNCED_KEYSTORE_PATH" "$JKS"
-              keytool -importkeystore -srckeystore "$JKS" -srcstoretype JKS -srcstorepass "$PASS" \
-                -destkeystore "$P12" -deststoretype PKCS12 -deststorepass "$PASS" -noprompt || cp "$JKS" "$P12"
-            fi
+            SRC_KS="$SYNCED_KEYSTORE_PATH"
           elif [ -f tools/morpheflow-data/morpheflow.keystore ]; then
-            cp tools/morpheflow-data/morpheflow.keystore "$JKS"
-            PASS="${MORPHEFLOW_KEYSTORE_PASSWORD:-morpheflow}"
-            ALIAS="${MORPHEFLOW_KEYSTORE_ALIAS:-morpheflow}"
-            keytool -importkeystore -srckeystore "$JKS" -srcstoretype JKS -srcstorepass "$PASS" \
-              -destkeystore "$P12" -deststoretype PKCS12 -deststorepass "$PASS" -noprompt || cp "$JKS" "$P12"
-          else
+            SRC_KS="tools/morpheflow-data/morpheflow.keystore"
+          fi
+
+          if [ -n "$SRC_KS" ]; then
+            FOUND_PASS=""
+            for cand in "$PASS" "automorph" "morpheflow" "morpheflow2026"; do
+              [ -z "$cand" ] && continue
+              if keytool -list -keystore "$SRC_KS" -storepass "$cand" >/dev/null 2>&1; then
+                FOUND_PASS="$cand"
+                break
+              fi
+            done
+            if [ -n "$FOUND_PASS" ]; then
+              PASS="$FOUND_PASS"
+              KS_INFO=$(keytool -list -keystore "$SRC_KS" -storepass "$PASS" 2>/dev/null || true)
+              if [ -z "$ALIAS" ]; then
+                ALIAS=$(printf '%s\n' "$KS_INFO" | awk -F',' '/PrivateKeyEntry/{gsub(/^[ \t]+|[ \t]+$/, "", $1); print $1; exit}')
+              fi
+              ALIAS="${ALIAS:-morpheflow}"
+              if printf '%s\n' "$KS_INFO" | grep -qi "Keystore type: PKCS12"; then
+                cp "$SRC_KS" "$P12"
+                keytool -importkeystore -srckeystore "$P12" -srcstoretype PKCS12 -srcstorepass "$PASS" \
+                  -destkeystore "$JKS" -deststoretype JKS -deststorepass "$PASS" -noprompt || cp "$P12" "$JKS"
+              else
+                cp "$SRC_KS" "$JKS"
+                keytool -importkeystore -srckeystore "$JKS" -srcstoretype JKS -srcstorepass "$PASS" \
+                  -destkeystore "$P12" -deststoretype PKCS12 -deststorepass "$PASS" -noprompt || cp "$JKS" "$P12"
+              fi
+            else
+              SRC_KS=""
+            fi
+          fi
+
+          if [ -z "$SRC_KS" ]; then
+            PASS="${PASS:-morpheflow2026}"
+            ALIAS="${ALIAS:-morpheflow}"
             keytool -genkeypair -v -keystore "$JKS" -storetype JKS -keyalg RSA -keysize 2048 -validity 10000 \
               -alias "$ALIAS" -storepass "$PASS" -keypass "$PASS" -dname "CN=MorpheFlow, O=MorpheFlow, C=US"
             keytool -importkeystore -srckeystore "$JKS" -srcstoretype JKS -srcstorepass "$PASS" \
