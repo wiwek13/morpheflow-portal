@@ -5551,7 +5551,7 @@ function buildObtainiumAppPayload(pkg, mode = obtainiumSourceMode) {
   if (mode === 'edge') {
     const origin = window.location.origin;
     const additionalSettings = JSON.stringify({
-      versionExtractionRegEx: '_([0-9][a-zA-Z0-9._-]*?)_(?:v[0-9][a-zA-Z0-9._-]*_)?patched\\.apk',
+      versionExtractionRegEx: '_v?([0-9][a-zA-Z0-9._-]*?)(?:_(?:arm64-v8a|armeabi-v7a|x86_64|x86|universal|patched))?\\.apk',
       matchGroupToUse: '1',
       apkFilterRegEx: '\\.apk$',
       autoCheckForUpdates: true
@@ -5573,10 +5573,8 @@ function buildObtainiumAppPayload(pkg, mode = obtainiumSourceMode) {
   const additionalSettings = JSON.stringify({
     fallbackToOlderReleases: true,
     includePrereleases: true,
-    filterReleaseTitlesByRegEx: `(${ciPkg}|${ciName})`,
-    apkFilterRegEx: `^${ciPkg}_`,
-    releaseTitleAsVersion: true,
-    versionExtractionRegEx: 'v?([0-9][0-9a-zA-Z._-]+)$',
+    apkFilterRegEx: `^${ciPkg}_v?`,
+    versionExtractionRegEx: '_v([0-9][0-9a-zA-Z._-]+?)(?:_(?:arm64-v8a|armeabi-v7a|x86_64|x86|universal|patched))?\\.apk$',
     matchGroupToUse: '1',
     sortMethodChoice: 'date'
   });

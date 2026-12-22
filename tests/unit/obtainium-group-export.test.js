@@ -46,7 +46,7 @@ test('Obtainium: Frontend app.js builds valid Obtainium payload with GitHub Rele
 
   assert.match(appJs, /function\s+buildObtainiumAppPayload/);
   assert.match(appJs, /fallbackToOlderReleases/);
-  assert.match(appJs, /filterReleaseTitlesByRegEx/);
+  assert.match(appJs, /apkFilterRegEx/);
   assert.match(appJs, /apkFilterRegEx/);
   assert.match(appJs, /obtainium:\/\/app\//);
   assert.match(appJs, /obtainium:\/\/apps\//);

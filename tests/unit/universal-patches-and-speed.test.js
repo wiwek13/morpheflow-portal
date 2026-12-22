@@ -250,17 +250,12 @@ test('Bundle & Patch Priority: App-specific patches and default options are prio
   assert.equal(patches[4].name, 'Disable Play Store updates');
 });
 
-test('Morphe Desktop CLI v1.20.0+: Validates bytecode-mode and isolated scratch directory flags', () => {
-  const jarPath = 'tools/morphe.jar';
-  assert.ok(fs.existsSync(jarPath), 'tools/morphe.jar must exist');
-
-  // Verify Morphe Desktop version report
-  const javaBin = fs.existsSync('/opt/homebrew/opt/openjdk/bin/java')
-    ? '/opt/homebrew/opt/openjdk/bin/java'
-    : 'java';
-
-  const output = execSync(`${javaBin} -jar ${jarPath} -V`, { encoding: 'utf8' });
-  assert.ok(output.includes('1.20.0'), `Morphe Desktop JAR must be v1.20.0+, got: ${output.trim()}`);
+test('NullForge (rvb) Engine + MorpheFlow Config Bridge: Required runtime scripts and binaries exist', () => {
+  assert.ok(fs.existsSync('scripts/build.sh'), 'scripts/build.sh must exist');
+  assert.ok(fs.existsSync('scripts/utils.sh'), 'scripts/utils.sh must exist');
+  assert.ok(fs.existsSync('scripts/morpheflow_to_rvb.py'), 'scripts/morpheflow_to_rvb.py must exist');
+  assert.ok(fs.existsSync('bin/paccer.jar'), 'bin/paccer.jar must exist');
+  assert.ok(fs.existsSync('bin/apksigner.jar'), 'bin/apksigner.jar must exist');
 });
 
 test('Universal vs App-Matched Patches: Visual separator components in CSS and HTML', () => {

@@ -36,10 +36,8 @@ def build_obtainium_payload(pkg: str, name: str, repo: str) -> dict:
     settings = {
         "fallbackToOlderReleases": True,
         "includePrereleases": True,
-        "filterReleaseTitlesByRegEx": f"({ci_pkg}|{ci_name})",
-        "apkFilterRegEx": f"^{ci_pkg}_",
-        "releaseTitleAsVersion": True,
-        "versionExtractionRegEx": r"v?([0-9][0-9a-zA-Z._-]+)$",
+        "apkFilterRegEx": f"^{ci_pkg}_v?",
+        "versionExtractionRegEx": r"_v([0-9][0-9a-zA-Z._-]+?)(?:_(?:arm64-v8a|armeabi-v7a|x86_64|x86|universal|patched))?\.apk$",
         "matchGroupToUse": "1",
         "sortMethodChoice": "date",
     }

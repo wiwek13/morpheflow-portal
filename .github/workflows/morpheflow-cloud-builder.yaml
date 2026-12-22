@@ -12,7 +12,6 @@ on:
         required: false
         default: ''
 
-  # Also allows running on schedule directly if desired
   schedule:
     - cron: '0 3 * * *'
 
@@ -23,7 +22,17 @@ permissions:
 jobs:
   patch-apps:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      PARALLEL_JOBS: "3"
+      RVB_JVM_MAX_HEAP: "3g"
+      RVB_DEDUP_MODE: "off"
+
+    services:
+      cf_solver:
+        image: ghcr.io/sarperavci/cloudflarebypassforscraping:latest
+        ports:
+          - 8000:8000
 
     steps:
       - name: Check out repository
@@ -41,379 +50,224 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Install dependencies
+      - name: Install system and Python dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          sudo apt-get update -qq && sudo apt-get install -y -qq aapt protobuf-compiler
+          sudo apt-get update -qq && sudo apt-get install -y -qq jq zip unzip
 
-      - name: Download Morphe Desktop JAR
-        run: |
-          mkdir -p tools
-          # Dynamically resolve latest Morphe Desktop release with fallback to 1.20.0 (Morphe Patcher 2.0+ engine)
-          LATEST_TAG=$(curl -s "https://api.github.com/repos/MorpheApp/morphe-desktop/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/' | sed 's/^v//')
-          MORPHE_VERSION="${LATEST_TAG:-1.20.0}"
-          echo "[*] Downloading Morphe Desktop v${MORPHE_VERSION} with high-speed Morphe Patcher 2.0+ engine..."
-          wget -q -O "tools/morphe.jar" \
-            "https://github.com/MorpheApp/morphe-desktop/releases/download/v${MORPHE_VERSION}/morphe-desktop-${MORPHE_VERSION}-all.jar" || \
-          wget -q -O "tools/morphe.jar" \
-            "https://github.com/MorpheApp/morphe-desktop/releases/download/v1.20.0/morphe-desktop-1.20.0-all.jar"
-          ls -lh tools/morphe.jar
-          java -jar tools/morphe.jar -v || true
-
-      - name: Sync configuration and state from Cloudflare Worker (if available)
+      - name: Sync configuration and keystore from Cloudflare Worker
         env:
           CF_WORKER_URL: ${{ inputs.runner_callback_url || secrets.CLOUDFLARE_WORKER_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          mkdir -p temp tools/morpheflow-data
           if [ -n "$CF_WORKER_URL" ]; then
-            echo "[*] Fetching configuration and build state from Cloudflare Worker: $CF_WORKER_URL"
-            python3 - << 'EOF' || true
-          import urllib.request, json, yaml, os
+            echo "[*] Fetching config and keystore from $CF_WORKER_URL"
+            python3 - << 'EOF'
+          import base64, json, os, urllib.request, yaml
           from pathlib import Path
 
-          url = os.environ.get('CF_WORKER_URL').rstrip('/') + '/api/runner/sync'
+          url = os.environ['CF_WORKER_URL'].rstrip('/') + '/api/runner/sync'
           secret = os.environ.get('WEBHOOK_SECRET', '')
-          try:
-              headers = {'User-Agent': 'MorpheFlow-CloudRunner'}
-              if secret:
-                  headers['X-Webhook-Secret'] = secret
-              req = urllib.request.Request(url, headers=headers)
-              with urllib.request.urlopen(req, timeout=15) as resp:
-                  payload = json.loads(resp.read().decode())
-                  config = payload.get('config', {})
-                  patched_apps = payload.get('patched_apps', [])
-                  repo_versions = payload.get('repo_versions', {})
+          headers = {'User-Agent': 'MorpheFlow-CloudRunner'}
+          if secret:
+              headers['X-Webhook-Secret'] = secret
+          req = urllib.request.Request(url, headers=headers)
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              payload = json.loads(resp.read().decode())
 
-                  os.makedirs('tools/morpheflow-data/state', exist_ok=True)
-                  with open('tools/morpheflow-data/config.yaml', 'w') as f:
-                      yaml.dump(config, f)
+          config = payload.get('config') or {}
+          Path('tools/morpheflow-data/config.yaml').write_text(yaml.safe_dump(config), encoding='utf-8')
 
-                  if repo_versions:
-                      with open('tools/morpheflow-data/state/repo_versions.json', 'w') as f:
-                          json.dump(repo_versions, f, indent=2)
+          app_sources = payload.get('app_sources') or {}
+          if app_sources:
+              Path('tools/morpheflow-data/app_sources.yaml').write_text(yaml.safe_dump(app_sources), encoding='utf-8')
 
-                  # Restore custom signing keystore from Cloudflare D1 if configured
-                  ks = payload.get('keystore')
-                  if ks and ks.get('has_custom') and ks.get('data_base64'):
-                      import base64
-                      ks_bytes = base64.b64decode(ks['data_base64'])
-                      ks_filename = ks.get('filename') or 'custom.keystore'
-                      ks_dest = Path('tools/morpheflow-data') / ks_filename
-                      ks_dest.parent.mkdir(parents=True, exist_ok=True)
-                      with open(ks_dest, 'wb') as kf:
-                          kf.write(ks_bytes)
-                      print(f"[✓] Restored custom signing keystore: {ks_dest} (alias: {ks.get('alias', 'custom')})")
-                      env_file = os.getenv('GITHUB_ENV')
-                      if env_file:
-                          with open(env_file, 'a') as ef:
-                              ef.write(f"MORPHEFLOW_KEYSTORE_PATH={ks_dest.resolve()}\n")
-                              ef.write(f"MORPHEFLOW_KEYSTORE_ALIAS={ks.get('alias', 'custom')}\n")
-                              if ks.get('keystore_pass'):
-                                  ef.write(f"MORPHEFLOW_KEYSTORE_PASSWORD={ks['keystore_pass']}\n")
-                              if ks.get('key_pass'):
-                                  ef.write(f"MORPHEFLOW_KEYSTORE_ENTRY_PASSWORD={ks['key_pass']}\n")
-
-                  # Cache Morphe community catalog so all release names, icons, and metadata are available
-                  try:
-                      cat_req = urllib.request.Request('https://morphe-patches.software/data/bundles.json', headers={'User-Agent': 'MorpheFlow-CloudRunner'})
-                      with urllib.request.urlopen(cat_req, timeout=15) as cat_resp, open('tools/morpheflow-data/state/morphe_catalog.json', 'w', encoding='utf-8') as cat_f:
-                          cat_f.write(cat_resp.read().decode())
-                      print('[✓] Successfully cached community catalog in runner state.')
-                  except Exception as cat_err:
-                      print(f'[!] Note: Could not cache community catalog: {cat_err}')
-
-                  # Restore customized patch options from database
-                  for pkg_obj in config.get('packages', []):
-                      pkg_id = pkg_obj.get('package') or pkg_obj.get('package_name')
-                      pkg_opts = pkg_obj.get('options', {})
-                      if pkg_id and isinstance(pkg_opts, dict):
-                          for owner, opt_data in pkg_opts.items():
-                              if opt_data:
-                                  opt_path = Path('tools/morpheflow-data/options') / pkg_id / f"{owner}_options.json"
-                                  opt_path.parent.mkdir(parents=True, exist_ok=True)
-                                  content = [opt_data] if isinstance(opt_data, dict) else opt_data
-                                  cleaned = []
-                                  for b in content:
-                                      if isinstance(b, dict):
-                                          meta = b.get('meta', {})
-                                          if isinstance(meta, dict):
-                                              if 'repo' in meta and 'source' not in meta:
-                                                  meta['source'] = meta.pop('repo')
-                                              allowed = {'createdAt', 'updatedAt', 'source', 'sha256'}
-                                              b['meta'] = {k: v for k, v in meta.items() if k in allowed}
-                                          cleaned.append(b)
-                                  with open(opt_path, 'w', encoding='utf-8') as opt_f:
-                                      json.dump(cleaned, opt_f, indent=2)
-
-                  # Download custom base APKs if configured (for unlisted/modded apps like InstaPrime)
-                  for pkg_obj in config.get('packages', []):
-                      pkg_id = pkg_obj.get('package') or pkg_obj.get('package_name')
-                      pkg_opts = pkg_obj.get('options', {}) if isinstance(pkg_obj.get('options'), dict) else {}
-                      base_apk_url = pkg_obj.get('base_apk_url') or pkg_opts.get('base_apk_url')
-                      if pkg_id and base_apk_url:
-                          print(f'[*] Custom base APK configured for {pkg_id}: {base_apk_url}')
-                          apk_dest_dir = Path('apps/original') / pkg_id
-                          apk_dest_dir.mkdir(parents=True, exist_ok=True)
-                          apk_dest_file = apk_dest_dir / f"{pkg_id}.apk"
-                          try:
-                              download_req = urllib.request.Request(base_apk_url, headers={'User-Agent': 'Mozilla/5.0 (Android; Mobile)'})
-                              with urllib.request.urlopen(download_req, timeout=90) as apk_resp, open(apk_dest_file, 'wb') as apk_f:
-                                  apk_f.write(apk_resp.read())
-                              print(f'[✓] Successfully staged custom base APK for {pkg_id} ({os.path.getsize(apk_dest_file)} bytes).')
-                          except Exception as apk_err:
-                              print(f'[!] Could not download custom base APK from {base_apk_url}: {apk_err}')
-
-                  # Populate stubs for already-patched apps so main.py skips up-to-date versions
-                  stub_count = 0
-                  for app in patched_apps:
-                      pkg = app.get('package')
-                      ver = app.get('version')
-                      fname = app.get('filename')
-                      if pkg and ver and fname:
-                          stub_path = Path('apps/patched') / pkg / ver / fname
-                          stub_path.parent.mkdir(parents=True, exist_ok=True)
-                          if not stub_path.exists():
-                              stub_path.touch()
-                              stub_count += 1
-                  print(f'[✓] Successfully synced config and {stub_count} existing app stubs from Worker D1.')
-          except Exception as e:
-              print(f'[!] Could not fetch runner state from Worker: {e}. Falling back to defaults.')
+          ks = payload.get('keystore') or {}
+          if ks.get('has_custom') and ks.get('data_base64'):
+              ks_bytes = base64.b64decode(ks['data_base64'])
+              ks_name = ks.get('filename') or 'custom.keystore'
+              ks_dest = Path('temp') / ks_name
+              ks_dest.write_bytes(ks_bytes)
+              with open(os.environ['GITHUB_ENV'], 'a') as ef:
+                  ef.write(f"SYNCED_KEYSTORE_PATH={ks_dest.resolve()}\n")
+                  ef.write(f"SYNCED_KEYSTORE_ALIAS={ks.get('alias') or 'morpheflow'}\n")
+                  ef.write(f"SYNCED_KEYSTORE_PASS={ks.get('keystore_pass') or 'morpheflow'}\n")
           EOF
-
-          # Ensure custom base APKs from GitHub release 'base-apks' are restored
-          echo "[*] Checking for persistent custom base APKs in GitHub release 'base-apks'..."
-          if gh release view base-apks -R "${{ github.repository }}" >/dev/null 2>&1; then
-            mkdir -p apps/original/com.instaprime.android
-            gh release download base-apks -R "${{ github.repository }}" -D "apps/original/com.instaprime.android" --pattern "com.instaprime.android.apk" --clobber || true
-            if [ ! -f "apps/original/com.instaprime.android/com.instaprime.android.apk" ]; then
-              gh release download base-apks -R "${{ github.repository }}" -D "apps/original/com.instaprime.android" --pattern "*InstaPrime*.apk" --clobber || true
-              alt_apk=$(find apps/original/com.instaprime.android -name "*.apk" | head -n 1)
-              if [ -n "$alt_apk" ] && [ "$alt_apk" != "apps/original/com.instaprime.android/com.instaprime.android.apk" ]; then
-                cp "$alt_apk" "apps/original/com.instaprime.android/com.instaprime.android.apk"
-              fi
-            fi
-            if [ -f "apps/original/com.instaprime.android/com.instaprime.android.apk" ]; then
-              echo "[✓] Successfully restored com.instaprime.android base APK ($(wc -c < "apps/original/com.instaprime.android/com.instaprime.android.apk") bytes)."
-            fi
-          fi
-          fi
-
-      - name: Run MorpheFlow Patching Pipeline
-        id: patch
-        env:
-          TARGET_PACKAGE: ${{ inputs.target_package }}
-          GOOPDL_ACCOUNT_EMAIL: ${{ secrets.GOOPDL_ACCOUNT_EMAIL }}
-          GOOPDL_AAS_TOKEN: ${{ secrets.GOOPDL_AAS_TOKEN }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MORPHEFLOW_KEYSTORE_BASE64: ${{ secrets.MORPHEFLOW_KEYSTORE_BASE64 || secrets.AUTOMORPH_KEYSTORE_BASE64 }}
-          MORPHEFLOW_KEYSTORE_PASSWORD: ${{ secrets.MORPHEFLOW_KEYSTORE_PASSWORD || secrets.AUTOMORPH_KEYSTORE_PASSWORD }}
-          AUTOMORPH_KEYSTORE_BASE64: ${{ secrets.MORPHEFLOW_KEYSTORE_BASE64 || secrets.AUTOMORPH_KEYSTORE_BASE64 }}
-          AUTOMORPH_KEYSTORE_PASSWORD: ${{ secrets.MORPHEFLOW_KEYSTORE_PASSWORD || secrets.AUTOMORPH_KEYSTORE_PASSWORD }}
-        run: |
-          mkdir -p apps/original apps/patched tools/morpheflow-data/state/logs tools/morpheflow-data/state/reports
-          START_TIME=$(date +%s)
-          
-          # Run main patcher
-          python scripts/main.py ${TARGET_PACKAGE:-} 2>&1 | tee tools/morpheflow-data/state/logs/last_run.log || true
-
-          END_TIME=$(date +%s)
-          DURATION=$((END_TIME - START_TIME))
-          echo "DURATION=$DURATION" >> $GITHUB_OUTPUT
-
-      - name: Clean up unchanged app stubs
-        run: |
-          # Remove 0-byte stubs so only newly compiled APKs remain in apps/patched
-          find apps/patched -name "*.apk" -size 0 -delete
-          find apps/patched -type d -empty -delete
-
-      - name: Create GitHub Release for Patched APKs
-        id: release
-        if: always()
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # Find newly compiled APKs (> 1MB)
-          APK_FILES=$(find apps/patched -name "*.apk" -size +1M 2>/dev/null || true)
-          
-          if [ -n "$APK_FILES" ]; then
-            REPO="${{ github.repository }}"
-            
-            for apk in $APK_FILES; do
-              fname=$(basename "$apk")
-              ver_dir=$(basename $(dirname "$apk"))
-              pkg_dir=$(basename $(dirname $(dirname "$apk")))
-              
-              app_name=$(python3 -c "import os, json; cat=json.load(open('tools/morpheflow-data/state/morphe_catalog.json')) if os.path.exists('tools/morpheflow-data/state/morphe_catalog.json') else {}; print(cat.get('store',{}).get('${pkg_dir}',{}).get('name') or '')" 2>/dev/null || true)
-              if [ -z "$app_name" ] || [ "$app_name" = "None" ]; then
-                app_name=$(python3 -c "import yaml; c=yaml.safe_load(open('tools/morpheflow-data/config.yaml')) if os.path.exists('tools/morpheflow-data/config.yaml') else {}; print(next((p.get('package_name') or p.get('name') for p in c.get('packages',[]) if (p.get('package') or p.get('package_name')) == '${pkg_dir}'), ''))" 2>/dev/null || true)
-              fi
-              if [ -z "$app_name" ] || [ "$app_name" = "None" ]; then
-                app_name=$(echo "${pkg_dir}" | awk -F. '{print $NF}' | sed 's/^[a-z]/\U&/')
-              fi
-              if [ "$pkg_dir" = "com.google.android.inputmethod.latin" ]; then app_name="Gboard"; fi
-              if [ "$pkg_dir" = "com.instaprime.android" ]; then app_name="InstaPrime"; fi
-              if [ "$pkg_dir" = "com.reddit.frontpage" ]; then app_name="Reddit"; fi
-              if [ "$pkg_dir" = "com.google.android.youtube" ]; then app_name="YouTube"; fi
-              if [ "$pkg_dir" = "com.google.android.apps.youtube.music" ]; then app_name="YouTube Music"; fi
-              if [ "$pkg_dir" = "com.twitter.android" ]; then app_name="Twitter"; fi
-              if [ "$pkg_dir" = "com.truecaller" ]; then app_name="Truecaller"; fi
-              if [ "$pkg_dir" = "com.sbs.train" ]; then app_name="MacroFactor Workouts"; fi
-              if [ "$pkg_dir" = "com.sbs.diet" ]; then app_name="MacroFactor"; fi
-              if [ "$pkg_dir" = "com.tantantribe.tribe" ]; then app_name="Tantan"; fi
-              if [ "$pkg_dir" = "com.spocky.projengmenu" ]; then app_name="Projectivy Launcher"; fi
-              
-              PER_APP_TAG="app-${pkg_dir}"
-              PER_APP_NOTES="/tmp/per_app_notes_${pkg_dir}.md"
-              PER_APP_TITLE_FILE="/tmp/per_app_title_${pkg_dir}.txt"
-
-              python3 scripts/generate_release_notes.py \
-                --pkg "${pkg_dir}" \
-                --name "${app_name}" \
-                --version "${ver_dir}" \
-                --apk "$apk" \
-                --repo "${REPO}" \
-                --out-notes "$PER_APP_NOTES" \
-                --out-title "$PER_APP_TITLE_FILE"
-
-              RELEASE_TITLE=$(cat "$PER_APP_TITLE_FILE" 2>/dev/null || echo "${app_name} v${ver_dir}")
-
-              echo "[*] Publishing clean canonical release for ${app_name}: ${PER_APP_TAG} ('${RELEASE_TITLE}')"
-
-              if gh release view "${PER_APP_TAG}" -R "${REPO}" >/dev/null 2>&1; then
-                gh release edit "${PER_APP_TAG}" -R "${REPO}" \
-                  --title "${RELEASE_TITLE}" \
-                  --notes-file "$PER_APP_NOTES"
-                gh release upload "${PER_APP_TAG}" "$apk" -R "${REPO}" --clobber
-              else
-                gh release create "${PER_APP_TAG}" "$apk" -R "${REPO}" \
-                  --title "${RELEASE_TITLE}" \
-                  --notes-file "$PER_APP_NOTES" \
-                  --latest=false || gh release upload "${PER_APP_TAG}" "$apk" -R "${REPO}" --clobber
-              fi
-              rm -f "$PER_APP_NOTES" "$PER_APP_TITLE_FILE"
-            done
-            
-            echo "TAG=app-${pkg_dir}" >> $GITHUB_OUTPUT
-            echo "RELEASE_URL=https://github.com/${REPO}/releases" >> $GITHUB_OUTPUT
           else
-            echo "[!] No new APKs needed building. All tracked apps are up to date."
-            echo "TAG=" >> $GITHUB_OUTPUT
-            echo "RELEASE_URL=" >> $GITHUB_OUTPUT
+            cp defaults/config.yaml tools/morpheflow-data/config.yaml
           fi
 
-      - name: Report Metrics & Sync to Cloudflare Worker
-        if: always()
-        env:
-          CF_WORKER_URL: ${{ inputs.runner_callback_url || secrets.CLOUDFLARE_WORKER_URL }}
-          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
-          RELEASE_TAG: ${{ steps.release.outputs.TAG }}
-          DURATION: ${{ steps.patch.outputs.DURATION || 0 }}
-          PACKAGE_FILTER: ${{ inputs.target_package }}
-          REPO: ${{ github.repository }}
+      - name: Prepare signing identity for rvb engine
         run: |
-          if [ -z "$CF_WORKER_URL" ]; then
-            echo "[*] No Cloudflare Worker URL specified. Metrics reporting skipped."
-            exit 0
+          mkdir -p temp/signing
+          PASS="${SYNCED_KEYSTORE_PASS:-morpheflow2026}"
+          ALIAS="${SYNCED_KEYSTORE_ALIAS:-morpheflow}"
+          JKS="temp/signing/morpheflow.keystore"
+          P12="temp/signing/morpheflow.p12"
+
+          if [ -n "${SYNCED_KEYSTORE_PATH-}" ] && [ -f "$SYNCED_KEYSTORE_PATH" ]; then
+            if [[ "$SYNCED_KEYSTORE_PATH" == *.p12 || "$SYNCED_KEYSTORE_PATH" == *.pfx ]]; then
+              cp "$SYNCED_KEYSTORE_PATH" "$P12"
+              keytool -importkeystore -srckeystore "$P12" -srcstoretype PKCS12 -srcstorepass "$PASS" \
+                -destkeystore "$JKS" -deststoretype JKS -deststorepass "$PASS" -noprompt || cp "$P12" "$JKS"
+            else
+              cp "$SYNCED_KEYSTORE_PATH" "$JKS"
+              keytool -importkeystore -srckeystore "$JKS" -srcstoretype JKS -srcstorepass "$PASS" \
+                -destkeystore "$P12" -deststoretype PKCS12 -deststorepass "$PASS" -noprompt || cp "$JKS" "$P12"
+            fi
+          elif [ -f tools/morpheflow-data/morpheflow.keystore ]; then
+            cp tools/morpheflow-data/morpheflow.keystore "$JKS"
+            PASS="${MORPHEFLOW_KEYSTORE_PASSWORD:-morpheflow}"
+            ALIAS="${MORPHEFLOW_KEYSTORE_ALIAS:-morpheflow}"
+            keytool -importkeystore -srckeystore "$JKS" -srcstoretype JKS -srcstorepass "$PASS" \
+              -destkeystore "$P12" -deststoretype PKCS12 -deststorepass "$PASS" -noprompt || cp "$JKS" "$P12"
+          else
+            keytool -genkeypair -v -keystore "$JKS" -storetype JKS -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias "$ALIAS" -storepass "$PASS" -keypass "$PASS" -dname "CN=MorpheFlow, O=MorpheFlow, C=US"
+            keytool -importkeystore -srckeystore "$JKS" -srcstoretype JKS -srcstorepass "$PASS" \
+              -destkeystore "$P12" -deststoretype PKCS12 -deststorepass "$PASS" -noprompt
           fi
 
-          python3 - << 'EOF' || true
-          import urllib.request, json, os, glob, time, hashlib
+          echo "RVB_KEYSTORE=$(realpath "$JKS")" >> "$GITHUB_ENV"
+          echo "RVB_KEYSTORE_P12=$(realpath "$P12")" >> "$GITHUB_ENV"
+          echo "RVB_KEYSTORE_PASS=$PASS" >> "$GITHUB_ENV"
+          echo "RVB_KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
+
+      - name: Convert MorpheFlow config to rvb build manifest
+        run: |
+          SRC_YAML="defaults/app_sources.yaml"
+          [ -f tools/morpheflow-data/app_sources.yaml ] && SRC_YAML="tools/morpheflow-data/app_sources.yaml"
+          python3 scripts/morpheflow_to_rvb.py \
+            --config tools/morpheflow-data/config.yaml \
+            --sources "$SRC_YAML" \
+            --target "${{ inputs.target_package }}" \
+            --out temp/morpheflow_build.json
+          cat temp/morpheflow_build.json
+
+      - name: Run NullForge (rvb) Patch Engine
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          chmod +x scripts/*.sh bin/aapt2/* bin/htmlq/* bin/toml/* 2>/dev/null || true
+          bash scripts/build.sh temp/morpheflow_build.json
+
+      - name: Normalize APK asset names for Obtainium & Orbit
+        run: |
+          mkdir -p build/release_assets
+          python3 - << 'EOF'
+          import json, shutil
           from pathlib import Path
 
-          worker_url = os.environ.get('CF_WORKER_URL').rstrip('/') + '/api/webhook/report'
-          secret = os.environ.get('WEBHOOK_SECRET', '')
-          tag = os.environ.get('RELEASE_TAG', '')
-          repo = os.environ.get('REPO', '')
-          pkg_filter = os.environ.get('PACKAGE_FILTER', '').strip()
-          duration = int(os.environ.get('DURATION', '0'))
+          build_json = Path('build.json')
+          data = json.loads(build_json.read_text(encoding='utf-8')) if build_json.exists() else {}
+          entries = data if isinstance(data, list) else data.get('builds', list(data.values()))
+          normalized = []
 
-          # Collect patched apps
-          patched_apps = []
-          for apk in Path('apps/patched').glob('*/*/*.apk'):
-              pkg = apk.parent.parent.name
-              ver = apk.parent.name
-              sz = apk.stat().st_size
-              dl_url = f'https://github.com/{repo}/releases/download/app-{pkg}/{apk.name}'
-              
-              h = hashlib.sha256()
-              with open(apk, 'rb') as af:
-                  while chunk := af.read(65536):
-                      h.update(chunk)
-              sha256_hash = h.hexdigest()
-
-              res_file = apk.parent / 'result.json'
-              res_json = None
-              applied_patches = []
-              if res_file.is_file():
-                  try:
-                      res_data = json.loads(res_file.read_text(encoding='utf-8'))
-                      res_data['sha256'] = sha256_hash
-                      res_data['virustotal'] = {
-                          'permalink': f'https://www.virustotal.com/gui/file/{sha256_hash}',
-                          'sha256': sha256_hash,
-                          'status': 'clean',
-                      }
-                      res_json = json.dumps(res_data)
-                      applied_patches = res_data.get('applied_patches') or []
-                  except Exception:
-                      pass
-              patched_apps.append({
+          for item in entries:
+              if not isinstance(item, dict):
+                  continue
+              pkg = item.get('pkg_name') or item.get('pkg') or ''
+              ver = str(item.get('version') or 'latest').lstrip('v')
+              arch = item.get('arch') or 'arm64-v8a'
+              apk_rel = item.get('apk') or item.get('output') or ''
+              src = Path(apk_rel)
+              if not src.exists():
+                  src = Path('build') / src.name
+              if not src.exists() or not pkg:
+                  continue
+              dest_name = f"{pkg}_v{ver}_{arch}.apk"
+              dest = Path('build/release_assets') / dest_name
+              shutil.copy2(src, dest)
+              normalized.append({
                   'package': pkg,
                   'version': ver,
-                  'arch': 'arm64-v8a',
-                  'filename': apk.name,
-                  'size_bytes': sz,
-                  'sha256': sha256_hash,
-                  'download_url': dl_url,
-                  'release_url': f'https://github.com/{repo}/releases/tag/app-{pkg}',
-                  'applied_patches': applied_patches,
-                  'result_json': res_json,
+                  'arch': arch,
+                  'filename': dest_name,
+                  'size_bytes': dest.stat().st_size,
+                  'applied_patches': item.get('applied_patches') or [],
               })
 
-          # Collect logs
-          log_file = Path('tools/morpheflow-data/state/logs/last_run.log')
-          logs = log_file.read_text(errors='replace').splitlines() if log_file.is_file() else []
+          Path('temp/normalized_builds.json').write_text(json.dumps(normalized, indent=2), encoding='utf-8')
+          print(f"[✓] Prepared {len(normalized)} normalized release asset(s)")
+          EOF
 
-          # Collect report HTML
-          report_file = Path('tools/morpheflow-data/state/reports/build_report.html')
-          report_html = report_file.read_text(errors='replace') if report_file.is_file() else ''
+      - name: Publish GitHub Release
+        id: publish_release
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          ASSETS=(build/release_assets/*.apk)
+          if [ ${#ASSETS[@]} -eq 0 ]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh release create "$TAG" "${ASSETS[@]}" \
+            --title "MorpheFlow Build #${{ github.run_number }}" \
+            --notes-file build.md || gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "published=true" >> "$GITHUB_OUTPUT"
 
-          repo_versions_file = Path('tools/morpheflow-data/state/repo_versions.json')
-          repo_versions = json.loads(repo_versions_file.read_text()) if repo_versions_file.is_file() else {}
+      - name: Report results to Cloudflare Worker
+        if: always()
+        env:
+          CF_WORKER_URL: ${{ inputs.runner_callback_url || secrets.CLOUDFLARE_WORKER_URL }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          RELEASE_TAG: ${{ steps.publish_release.outputs.tag }}
+          REPO: ${{ github.repository }}
+          TARGET_PACKAGE: ${{ inputs.target_package }}
+        run: |
+          if [ -z "$CF_WORKER_URL" ]; then
+            exit 0
+          fi
+          python3 - << 'EOF'
+          import hashlib, json, os, urllib.request
+          from pathlib import Path
 
-          run_tag = tag if tag else f"check-{int(time.time())}"
+          norm_file = Path('temp/normalized_builds.json')
+          builds = json.loads(norm_file.read_text(encoding='utf-8')) if norm_file.exists() else []
+          tag = os.environ.get('RELEASE_TAG', '')
+          repo = os.environ.get('REPO', '')
+
+          patched_apps = []
+          for b in builds:
+              fpath = Path('build/release_assets') / b['filename']
+              h = hashlib.sha256(fpath.read_bytes()) if fpath.exists() else None
+              sha256_hash = h.hexdigest() if h else ''
+              vt_permalink = f"https://www.virustotal.com/gui/file/{sha256_hash}" if sha256_hash else ''
+              dl_url = f"https://github.com/{repo}/releases/download/{tag}/{b['filename']}" if tag and repo else ''
+              rel_url = f"https://github.com/{repo}/releases/tag/{tag}" if tag and repo else ''
+              patched_apps.append({
+                  'package': b['package'],
+                  'version': b['version'],
+                  'arch': b['arch'],
+                  'filename': b['filename'],
+                  'size_bytes': b['size_bytes'],
+                  'sha256': sha256_hash,
+                  'vt_permalink': vt_permalink,
+                  'download_url': dl_url,
+                  'release_url': rel_url,
+                  'applied_patches': b.get('applied_patches', []),
+              })
+
           payload = {
-              'run_id': f'run-gh-{run_tag}',
-              'status': 'success' if (patched_apps or not pkg_filter) else 'failed',
-              'returncode': 0 if (patched_apps or not pkg_filter) else 1,
-              'duration_seconds': duration,
-              'duration_formatted': f'{duration // 60}m {duration % 60}s',
-              'source': 'github_actions',
-              'package': pkg_filter if pkg_filter else None,
+              'run_id': os.environ.get('GITHUB_RUN_ID', ''),
+              'status': 'success' if patched_apps else 'failed',
+              'returncode': 0 if patched_apps else 1,
+              'source': 'cloud_builder',
+              'package': os.environ.get('TARGET_PACKAGE') or None,
               'patched_apps': patched_apps,
-              'logs': logs[-1000:],
-              'report_html': report_html,
-              'repo_versions': repo_versions,
           }
 
-          req = urllib.request.Request(
-              worker_url,
-              data=json.dumps(payload).encode('utf-8'),
-              headers={
-                  'Content-Type': 'application/json',
-                  'X-Webhook-Secret': secret,
-                  'User-Agent': 'MorpheFlow-CloudRunner',
-              },
-              method='POST'
-          )
-          try:
-              with urllib.request.urlopen(req, timeout=15) as resp:
-                  print(f'[✓] Successfully reported metrics to Cloudflare Worker ({resp.status}).')
-          except Exception as e:
-              print(f'[!] Failed to report metrics to Cloudflare Worker: {e}')
+          url = os.environ['CF_WORKER_URL'].rstrip('/') + '/api/webhook/report'
+          headers = {'Content-Type': 'application/json', 'User-Agent': 'MorpheFlow-CloudRunner'}
+          secret = os.environ.get('WEBHOOK_SECRET', '')
+          if secret:
+              headers['X-Webhook-Secret'] = secret
+          req = urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              print(f"[✓] Reported {len(patched_apps)} app(s) to Worker: HTTP {resp.status}")
           EOF

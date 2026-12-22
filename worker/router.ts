@@ -1054,10 +1054,8 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
         additionalSettings: JSON.stringify({
           fallbackToOlderReleases: true,
           includePrereleases: true,
-          filterReleaseTitlesByRegEx: `(${ciPkg}|${ciName})`,
-          apkFilterRegEx: `^${ciPkg}_`,
-          releaseTitleAsVersion: true,
-          versionExtractionRegEx: 'v?([0-9][0-9a-zA-Z._-]+)$',
+          apkFilterRegEx: `^${ciPkg}_v?`,
+          versionExtractionRegEx: '_v([0-9][0-9a-zA-Z._-]+?)(?:_(?:arm64-v8a|armeabi-v7a|x86_64|x86|universal|patched))?\\.apk$',
           matchGroupToUse: '1',
           sortMethodChoice: 'date',
         }),
@@ -1097,10 +1095,8 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
     const additionalSettings = JSON.stringify({
       fallbackToOlderReleases: true,
       includePrereleases: true,
-      filterReleaseTitlesByRegEx: `(${ciPkg}|${ciName})`,
-      apkFilterRegEx: `^${ciPkg}_`,
-      releaseTitleAsVersion: true,
-      versionExtractionRegEx: 'v?([0-9][0-9a-zA-Z._-]+)$',
+      apkFilterRegEx: `^${ciPkg}_v?`,
+      versionExtractionRegEx: '_v([0-9][0-9a-zA-Z._-]+?)(?:_(?:arm64-v8a|armeabi-v7a|x86_64|x86|universal|patched))?\\.apk$',
       matchGroupToUse: '1',
       sortMethodChoice: 'date',
     });
@@ -2170,10 +2166,8 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
         additionalSettings: JSON.stringify({
           fallbackToOlderReleases: true,
           includePrereleases: true,
-          filterReleaseTitlesByRegEx: `(${ciPkg}|${ciName})`,
-          apkFilterRegEx: `^${ciPkg}_`,
-          releaseTitleAsVersion: true,
-          versionExtractionRegEx: 'v?([0-9][0-9a-zA-Z._-]+)$',
+          apkFilterRegEx: `^${ciPkg}_v?`,
+          versionExtractionRegEx: '_v([0-9][0-9a-zA-Z._-]+?)(?:_(?:arm64-v8a|armeabi-v7a|x86_64|x86|universal|patched))?\\.apk$',
           matchGroupToUse: '1',
           sortMethodChoice: 'date',
         }),
