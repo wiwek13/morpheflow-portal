@@ -58,7 +58,7 @@ jobs:
 
       - name: Sync configuration and keystore from Cloudflare Worker
         env:
-          CF_WORKER_URL: ${{ inputs.runner_callback_url || secrets.CLOUDFLARE_WORKER_URL }}
+          CF_WORKER_URL: ${{ inputs.runner_callback_url || secrets.CLOUDFLARE_WORKER_URL || vars.CLOUDFLARE_WORKER_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
         run: |
           mkdir -p temp tools/morpheflow-data
@@ -188,7 +188,7 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CF_WORKER_URL: ${{ inputs.runner_callback_url || secrets.CLOUDFLARE_WORKER_URL }}
+          CF_WORKER_URL: ${{ inputs.runner_callback_url || secrets.CLOUDFLARE_WORKER_URL || vars.CLOUDFLARE_WORKER_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           REPO: ${{ github.repository }}
           TARGET_PACKAGE: ${{ inputs.target_package }}
