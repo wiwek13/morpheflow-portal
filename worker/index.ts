@@ -217,19 +217,20 @@ export default {
 
     if (shouldRunBuild) {
       const runId = `cron-${Date.now()}`;
-      const neededPkgs = Array.from(new Set([...waitingPkgs, ...updatingPkgs]));
-      const targetPackage = isScheduledHour ? '' : neededPkgs.join(',');
-      const acquired = await storage.acquireLock({
-        run_id: runId,
-        source: 'scheduler',
-        package: targetPackage || null,
-        started_at: Date.now() / 1000,
-      });
+      const neededPkgs: string[] = isScheduledHour
+        ? configuredPkgs
+        : Array.from(new Set([...waitingPkgs, ...updatingPkgs]));
 
-      if (!acquired) {
-        console.log('[MorpheFlow Cron Trigger] Run skipped: An active execution lock is already held.');
-        return;
-      }
+      const queueItems = neededPkgs.map((pkg: string) => ({
+        package: pkg,
+        reason: waitingPkgs.includes(pkg)
+          ? 'unbuilt_waiting'
+          : updatingPkgs.includes(pkg)
+          ? 'recommended_update'
+          : 'scheduled_refresh',
+      }));
+      const queue = await storage.enqueueUpdates(queueItems);
+      const runnerStatus = await storage.getRunnerStatus();
 
       let triggerReason = `daily scheduled target time (${scheduleStr} UTC)`;
       if (hasWaitingApps && hasUpdates) {
@@ -237,45 +238,16 @@ export default {
       } else if (hasWaitingApps) {
         triggerReason = `unbuilt waiting apps (${waitingPkgs.join(', ')})`;
       } else if (hasUpdates) {
-        triggerReason = `upstream app updates available (${updatingPkgs.join(', ')})`;
+        triggerReason = `upstream app/patch updates available (${updatingPkgs.join(', ')})`;
       }
 
       await storage.appendRunLogs(runId, [
-        `[*] MorpheFlow automated build triggered via Cloudflare Cron Trigger for ${triggerReason} at ${new Date().toISOString()}`,
+        `[*] Cloudflare hourly scheduler checked ${configuredPkgs.length} app(s) for ${triggerReason} at ${new Date().toISOString()}`,
+        `[*] Enqueued ${neededPkgs.length} package(s) into MacBook update queue (total queued: ${queue.length}).`,
+        runnerStatus.online
+          ? `[✓] MacBook runner (${runnerStatus.hostname || runnerStatus.runner_id}) is ONLINE — will drain queue one by one.`
+          : `[⏳] MacBook runner is OFFLINE — queue persisted in D1 and will be drained automatically when MacBook comes online (hourly retry active).`,
       ]);
-
-      // Dispatch to GitHub Actions if configured
-      if (env.GITHUB_TOKEN && env.GITHUB_REPO) {
-        try {
-          const ghUrl = `https://api.github.com/repos/${env.GITHUB_REPO}/actions/workflows/morpheflow-cloud-builder.yaml/dispatches`;
-          const workerUrl = env.CLOUDFLARE_WORKER_URL || 'https://morpheflow.w161112218.workers.dev';
-          const res = await fetch(ghUrl, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${env.GITHUB_TOKEN}`,
-              Accept: 'application/vnd.github.v3+json',
-              'User-Agent': 'MorpheFlow-CloudflareWorker',
-            },
-            body: JSON.stringify({
-              ref: 'main',
-              inputs: {
-                target_package: targetPackage,
-                runner_callback_url: workerUrl,
-              },
-            }),
-          });
-
-          if (res.ok || res.status === 204) {
-            await storage.appendRunLogs(runId, ['[✓] Dispatched build runner to GitHub Actions.']);
-          } else {
-            await storage.appendRunLogs(runId, [`[!] GitHub Actions dispatch failed with code ${res.status}`]);
-          }
-        } catch (err: any) {
-          await storage.appendRunLogs(runId, [`[✗] Error dispatching scheduled run: ${err.message}`]);
-        }
-      } else {
-        await storage.appendRunLogs(runId, ['[!] GitHub Actions secrets not fully configured in Worker environment.']);
-      }
     }
   },
 };

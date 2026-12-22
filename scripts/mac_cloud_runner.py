@@ -16,9 +16,11 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -542,9 +544,40 @@ def publish_github_release(
     return tag, release_url, download_url
 
 
-def post_worker_webhook(worker_url: str, webhook_secret: str, results: list[dict[str, Any]]) -> int:
+def post_worker_webhook(
+    worker_url: str,
+    webhook_secret: str,
+    results: list[dict[str, Any]],
+    target_package: str = "",
+) -> int:
     url = worker_url.rstrip("/") + "/api/webhook/report"
-    payload = json.dumps({"results": results}).encode("utf-8")
+    patched_apps = [
+        {
+            "package": r["package"],
+            "version": r.get("version", ""),
+            "arch": r.get("arch", "arm64-v8a"),
+            "filename": r.get("filename") or f"{r['package']}_v{r.get('version', '0')}_{r.get('arch', 'arm64-v8a')}.apk",
+            "size_bytes": r.get("size_bytes", 0),
+            "sha256": r.get("sha256", ""),
+            "download_url": r.get("download_url", ""),
+            "release_url": r.get("release_url", ""),
+            "applied_patches": r.get("applied_patches", []),
+        }
+        for r in results
+        if r.get("status") == "success"
+    ]
+    overall_ok = len(patched_apps) > 0 and all(r.get("status") == "success" for r in results)
+    failed_err = next((r.get("error") for r in results if r.get("status") != "success" and r.get("error")), None)
+    payload = json.dumps(
+        {
+            "run_id": f"mac-{int(time.time())}",
+            "status": "success" if overall_ok else "failed",
+            "package": target_package or (results[0]["package"] if len(results) == 1 else None),
+            "source": "mac_runner",
+            "patched_apps": patched_apps,
+            "error": failed_err,
+        }
+    ).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
         "User-Agent": USER_AGENT,
@@ -554,6 +587,27 @@ def post_worker_webhook(worker_url: str, webhook_secret: str, results: list[dict
     req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=25) as resp:
         return resp.status
+
+
+def claim_next_queued_item(
+    worker_url: str,
+    webhook_secret: str,
+    runner_id: str,
+    hostname: str,
+) -> dict[str, Any]:
+    url = worker_url.rstrip("/") + "/api/runner/claim"
+    payload = json.dumps(
+        {"runner_id": runner_id, "hostname": hostname, "platform": "macos"}
+    ).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+    if webhook_secret:
+        headers["X-Webhook-Secret"] = webhook_secret
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def cleanup_repo_artifacts() -> None:
@@ -632,6 +686,7 @@ def run_mac_build(
                     java_bin, cli_jar, stock_apk, mpp_files, ks_path, ks_pass, ks_alias, pkg, ver, arch, entry, workdir
                 )
                 sha256_hex = hashlib.sha256(out_apk.read_bytes()).hexdigest()
+                size_bytes = out_apk.stat().st_size
                 tag, release_url, download_url = publish_github_release(
                     gh_repo, pkg, app_name, ver, out_apk, sha256_hex, applied
                 )
@@ -641,6 +696,8 @@ def run_mac_build(
                         "app_name": app_name,
                         "version": ver,
                         "arch": arch,
+                        "filename": out_apk.name,
+                        "size_bytes": size_bytes,
                         "status": "success",
                         "release_tag": tag,
                         "release_url": release_url,
@@ -666,11 +723,88 @@ def run_mac_build(
                         item.unlink(missing_ok=True)
 
     if worker_url and results:
-        status = post_worker_webhook(worker_url, webhook_secret, results)
+        status = post_worker_webhook(worker_url, webhook_secret, results, target_package=target_package)
         print(f"[✓] Reported {len(results)} result(s) to Cloudflare Worker: HTTP {status}")
 
     cleanup_repo_artifacts()
     return 0 if any(r.get("status") == "success" for r in results) else 1
+
+
+def run_daemon(
+    worker_url: str,
+    webhook_secret: str,
+    gh_repo: str,
+    arch_override: str,
+    poll_interval: int,
+) -> int:
+    hostname = socket.gethostname()
+    runner_id = f"mac-{hostname}"
+    print(f"[*] MorpheFlow MacBook daemon started ({runner_id}), polling {worker_url} every {poll_interval}s")
+    while True:
+        try:
+            claim = claim_next_queued_item(worker_url, webhook_secret, runner_id, hostname)
+            item = claim.get("item")
+            if item and item.get("package"):
+                pkg = str(item["package"]).strip()
+                print(f"[*] Claimed queued update: {pkg} (remaining queue: {claim.get('queue_length', 0)})")
+                run_mac_build(pkg, worker_url, webhook_secret, gh_repo, arch_override)
+                continue
+        except Exception as exc:
+            print(f"[!] Daemon poll/build error: {exc}")
+        finally:
+            cleanup_repo_artifacts()
+        time.sleep(max(5, poll_interval))
+
+
+def install_launchd_agent(poll_interval: int = 30) -> Path:
+    plist_path = Path.home() / "Library" / "LaunchAgents" / "com.morpheflow.runner.plist"
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    py_bin = sys.executable
+    script_path = Path(__file__).resolve()
+    path_env = f"/opt/homebrew/bin:/opt/homebrew/opt/openjdk@21/bin:/usr/local/bin:/usr/bin:/bin"
+    plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.morpheflow.runner</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{py_bin}</string>
+    <string>{script_path}</string>
+    <string>--daemon</string>
+    <string>--poll-interval</string>
+    <string>{poll_interval}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>{REPO_ROOT}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>{path_env}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/tmp/morpheflow-runner.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/morpheflow-runner.log</string>
+</dict>
+</plist>
+"""
+    plist_path.write_text(plist_content, encoding="utf-8")
+    subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True)
+    subprocess.run(["launchctl", "load", str(plist_path)], check=True)
+    return plist_path
+
+
+def uninstall_launchd_agent() -> None:
+    plist_path = Path.home() / "Library" / "LaunchAgents" / "com.morpheflow.runner.plist"
+    if plist_path.exists():
+        subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True)
+        plist_path.unlink(missing_ok=True)
 
 
 def _load_dotenv_if_present() -> None:
@@ -696,9 +830,23 @@ def main() -> int:
     parser.add_argument("--webhook-secret", default=os.environ.get("WEBHOOK_SECRET", ""))
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", DEFAULT_GITHUB_REPO))
     parser.add_argument("--arch", default="", help="Override target arch (e.g. arm64-v8a)")
+    parser.add_argument("--daemon", action="store_true", help="Poll Cloudflare Worker queue and drain updates one by one.")
+    parser.add_argument("--poll-interval", type=int, default=30, help="Seconds between queue polls in --daemon mode.")
+    parser.add_argument("--install-launchd", action="store_true", help="Install & start macOS LaunchAgent for automatic background queue draining.")
+    parser.add_argument("--uninstall-launchd", action="store_true", help="Unload & remove macOS LaunchAgent.")
     args = parser.parse_args()
 
     try:
+        if args.install_launchd:
+            p = install_launchd_agent(args.poll_interval)
+            print(f"[✓] Installed and started LaunchAgent: {p}")
+            return 0
+        if args.uninstall_launchd:
+            uninstall_launchd_agent()
+            print("[✓] Uninstalled LaunchAgent")
+            return 0
+        if args.daemon:
+            return run_daemon(args.worker_url, args.webhook_secret, args.repo, args.arch, args.poll_interval)
         return run_mac_build(args.target, args.worker_url, args.webhook_secret, args.repo, args.arch)
     finally:
         cleanup_repo_artifacts()

@@ -740,4 +740,107 @@ export class StorageService {
       .bind(pkg)
       .run();
   }
+
+  async getUpdateQueue(): Promise<any[]> {
+    const queue = await this.getConfig<any[]>('update_queue');
+    return Array.isArray(queue) ? queue : [];
+  }
+
+  async enqueueUpdates(
+    items: Array<{ package: string; reason?: string; recommended_version?: string | null }>
+  ): Promise<any[]> {
+    const queue = await this.getUpdateQueue();
+    const byPkg = new Map<string, any>();
+    for (const q of queue) {
+      if (q && typeof q.package === 'string') byPkg.set(q.package, q);
+    }
+    const now = Date.now();
+    for (const item of items) {
+      const pkg = String(item.package || '').trim();
+      if (!pkg) continue;
+      const existing = byPkg.get(pkg);
+      if (existing) {
+        if (item.reason) existing.reason = item.reason;
+        if (item.recommended_version) existing.recommended_version = item.recommended_version;
+        if (existing.status === 'failed') existing.status = 'pending';
+      } else {
+        byPkg.set(pkg, {
+          package: pkg,
+          reason: item.reason || 'update_available',
+          recommended_version: item.recommended_version || null,
+          status: 'pending',
+          attempts: 0,
+          queued_at: now,
+          claimed_at: null,
+          claimed_by: null,
+          last_error: null,
+        });
+      }
+    }
+    const next = Array.from(byPkg.values());
+    await this.setConfig('update_queue', next);
+    return next;
+  }
+
+  async claimNextQueuedUpdate(runnerId: string): Promise<{ item: any | null; queue_length: number }> {
+    const queue = await this.getUpdateQueue();
+    const now = Date.now();
+    const staleMs = 20 * 60 * 1000;
+    for (const q of queue) {
+      if (q.status === 'in_progress' && q.claimed_at && now - Number(q.claimed_at) > staleMs) {
+        q.status = 'pending';
+        q.claimed_at = null;
+      }
+    }
+    const next = queue.find((q) => q.status === 'pending' && Number(q.attempts || 0) < 10) || null;
+    if (next) {
+      next.status = 'in_progress';
+      next.claimed_at = now;
+      next.claimed_by = runnerId;
+      next.attempts = Number(next.attempts || 0) + 1;
+      await this.setConfig('update_queue', queue);
+    }
+    const remaining = queue.filter((q) => q.status === 'pending' || q.status === 'in_progress').length;
+    return { item: next, queue_length: remaining };
+  }
+
+  async completeQueuedUpdate(pkg: string, success: boolean, errorMsg?: string): Promise<any[]> {
+    const queue = await this.getUpdateQueue();
+    const now = Date.now();
+    let updated: any[];
+    if (success) {
+      updated = queue.filter((q) => q.package !== pkg);
+    } else {
+      updated = queue.map((q) =>
+        q.package === pkg
+          ? { ...q, status: 'pending', claimed_at: null, last_attempt_at: now, last_error: errorMsg || 'Build failed' }
+          : q
+      );
+    }
+    await this.setConfig('update_queue', updated);
+    return updated;
+  }
+
+  async recordRunnerHeartbeat(runnerId: string, meta?: { hostname?: string; platform?: string }): Promise<void> {
+    await this.setConfig('mac_runner_status', {
+      runner_id: runnerId,
+      hostname: meta?.hostname || 'macbook',
+      platform: meta?.platform || 'macos',
+      last_seen_at: Date.now(),
+    });
+  }
+
+  async getRunnerStatus(): Promise<{ online: boolean; runner_id: string | null; hostname: string | null; last_seen_at: number | null }> {
+    const st = await this.getConfig<any>('mac_runner_status');
+    if (!st || !st.last_seen_at) {
+      return { online: false, runner_id: null, hostname: null, last_seen_at: null };
+    }
+    const online = Date.now() - Number(st.last_seen_at) < 180_000;
+    return {
+      online,
+      runner_id: st.runner_id || null,
+      hostname: st.hostname || null,
+      last_seen_at: Number(st.last_seen_at),
+    };
+  }
 }

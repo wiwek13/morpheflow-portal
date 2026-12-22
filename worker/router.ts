@@ -610,7 +610,7 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
   // Cross-Origin Request Forgery (CSRF) defense for state-modifying routes:
   // Reject mutations originating from external third-party web origins unless using Bearer API token or webhook
   if (origin && !allowedOrigins.includes(origin) && (method === 'POST' || method === 'PUT' || method === 'DELETE')) {
-    if (path !== '/api/webhook/report') {
+    if (path !== '/api/webhook/report' && path !== '/api/runner/claim' && path !== '/api/runner/heartbeat') {
       const authHeader = request.headers.get('Authorization') || '';
       if (!authHeader.startsWith('Bearer ')) {
         return json({ error: 'Forbidden: Cross-origin state mutation blocked by security policy.' }, 403);
@@ -731,8 +731,10 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
   );
 
   const isConfigWithWebhook =
-    (path === '/api/config' || path === '/api/runner/sync') &&
-    method === 'GET' &&
+    (
+      ((path === '/api/config' || path === '/api/runner/sync' || path === '/api/runner/status') && method === 'GET') ||
+      ((path === '/api/runner/claim' || path === '/api/runner/heartbeat') && method === 'POST')
+    ) &&
     isAuthorizedWebhook;
   const isReportWithWebhook = path === '/api/webhook/report' && method === 'POST';
   const isObtainiumEndpoint =
@@ -1010,6 +1012,52 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
       },
       patched_apps: patchedApps,
       repo_versions: repoVersions,
+      keystore,
+      app_sources: appSources,
+    });
+  }
+
+  // 3a-2. MacBook Runner Status / Heartbeat / Queue Claim
+  if (path === '/api/runner/status' && method === 'GET') {
+    const runner = await storage.getRunnerStatus();
+    const updateQueue = await storage.getUpdateQueue();
+    return json({ runner, update_queue: updateQueue, queue_length: updateQueue.length });
+  }
+
+  if (path === '/api/runner/heartbeat' && method === 'POST') {
+    const body = await request.json<any>().catch(() => ({}));
+    const runnerId = String(body.runner_id || body.hostname || 'macbook-runner');
+    await storage.recordRunnerHeartbeat(runnerId, {
+      hostname: body.hostname,
+      platform: body.platform || 'macos',
+    });
+    const queue = await storage.getUpdateQueue();
+    return json({ ok: true, runner: await storage.getRunnerStatus(), queue_length: queue.length });
+  }
+
+  if (path === '/api/runner/claim' && method === 'POST') {
+    const body = await request.json<any>().catch(() => ({}));
+    const runnerId = String(body.runner_id || body.hostname || 'macbook-runner');
+    await storage.recordRunnerHeartbeat(runnerId, {
+      hostname: body.hostname,
+      platform: body.platform || 'macos',
+    });
+    const { item, queue_length } = await storage.claimNextQueuedUpdate(runnerId);
+    if (!item) {
+      return json({ item: null, queue_length });
+    }
+    const rawPackages = await storage.listPackages();
+    const patchedApps = await storage.listPatchedApps();
+    const lastRun = await storage.getLastRunInfo();
+    const packages = attachLastResultsToPackages(rawPackages, patchedApps, lastRun);
+    const repos = await storage.getPatchRepos();
+    const system = (await storage.getConfig('system')) || {};
+    const keystore = (await storage.getKeystore()) || { has_custom: false };
+    const appSources = await storage.getAppSources();
+    return json({
+      item,
+      queue_length,
+      config: { ...system, patch_repos: repos, packages, app_sources: appSources },
       keystore,
       app_sources: appSources,
     });
@@ -1973,9 +2021,11 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
           await storage.appendRunLogs(runId, logsToAppend);
         }
       } else {
+        await storage.enqueueUpdates(packages.map((p) => ({ package: p, reason: 'manual_batch' })));
+        await storage.releaseLock(runId);
         await storage.appendRunLogs(runId, [
-          '[ℹ] Note: GITHUB_TOKEN & GITHUB_REPO not set in Worker environment.',
-          'Runs can be fulfilled by local runner or external hybrid agent webhook.',
+          `[↻] Enqueued ${packages.length} package(s) into MacBook update queue: ${packages.join(', ')}`,
+          '[⏳] Waiting for MacBook runner poll to build, upload to GitHub Releases, and clean local files.',
         ]);
       }
 
@@ -2056,9 +2106,15 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
         await storage.appendRunLogs(runId, [`[!] ${dispatchMsg}`]);
       }
     } else {
+      const targetList = pkg
+        ? [pkg]
+        : (await storage.listPackages()).filter((p) => p.enabled !== false).map((p) => p.package);
+      await storage.enqueueUpdates(targetList.map((p) => ({ package: p, reason: 'manual_trigger' })));
+      await storage.releaseLock(runId);
+      dispatchMsg = `Enqueued ${targetList.length} package(s) for MacBook runner.`;
       await storage.appendRunLogs(runId, [
-        '[ℹ] Note: GITHUB_TOKEN & GITHUB_REPO not set in Worker environment.',
-        'Runs can be fulfilled by GitHub Actions runner or external hybrid agent webhook.',
+        `[↻] ${dispatchMsg} (${targetList.join(', ')})`,
+        '[⏳] MacBook runner will drain the queue one by one when online.',
       ]);
     }
 
@@ -2389,8 +2445,18 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
       await storage.setConfig('repo_versions', payload.repo_versions);
     }
 
-    // Release lock (per-package or all)
+    // Release lock (per-package or all) and update MacBook queue
     await storage.releaseLock(payload.package || null);
+    if (payload.package) {
+      await storage.completeQueuedUpdate(payload.package, status === 'success', payload.error);
+    }
+    if (Array.isArray(payload.patched_apps)) {
+      for (const a of payload.patched_apps) {
+        if (a && a.package) {
+          await storage.completeQueuedUpdate(a.package, status === 'success', payload.error);
+        }
+      }
+    }
 
     // Dispatch Notifications (Telegram / Discord)
     try {
