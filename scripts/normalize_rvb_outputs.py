@@ -61,6 +61,7 @@ def normalize_outputs(
             continue
         ver = str(item.get("version") or "latest").lstrip("v").strip() or "latest"
         arch = str(item.get("arch_token") or item.get("arch") or "arm64-v8a").strip() or "arm64-v8a"
+        app_name = str(item.get("display_name") or item.get("name") or pkg).strip()
         src = _find_apk_for_entry(build_dir, item)
         if not src:
             continue
@@ -70,6 +71,7 @@ def normalize_outputs(
         shutil.copy2(src, dest)
         normalized.append({
             "package": pkg,
+            "app_name": app_name,
             "version": ver,
             "arch": arch,
             "filename": dest_name,

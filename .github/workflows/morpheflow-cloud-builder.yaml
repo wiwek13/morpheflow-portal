@@ -161,58 +161,56 @@ jobs:
             --out-dir build/release_assets \
             --manifest-out temp/normalized_builds.json
 
-      - name: Publish GitHub Release
-        id: publish_release
+      - name: Publish per-app GitHub Releases & report webhook to Cloudflare Worker
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="build-${{ github.run_number }}"
-          ASSETS=(build/release_assets/*.apk)
-          if [ ${#ASSETS[@]} -eq 0 ]; then
-            echo "published=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          gh release create "$TAG" "${ASSETS[@]}" \
-            --title "MorpheFlow Build #${{ github.run_number }}" \
-            --notes-file build.md || gh release upload "$TAG" "${ASSETS[@]}" --clobber
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "published=true" >> "$GITHUB_OUTPUT"
-
-      - name: Report results to Cloudflare Worker
-        if: always()
-        env:
           CF_WORKER_URL: ${{ inputs.runner_callback_url || secrets.CLOUDFLARE_WORKER_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
-          RELEASE_TAG: ${{ steps.publish_release.outputs.tag }}
           REPO: ${{ github.repository }}
           TARGET_PACKAGE: ${{ inputs.target_package }}
         run: |
-          if [ -z "$CF_WORKER_URL" ]; then
-            exit 0
-          fi
           python3 - << 'EOF'
-          import hashlib, json, os, urllib.request
+          import hashlib, json, os, subprocess, urllib.request
           from pathlib import Path
 
           norm_file = Path('temp/normalized_builds.json')
           builds = json.loads(norm_file.read_text(encoding='utf-8')) if norm_file.exists() else []
-          tag = os.environ.get('RELEASE_TAG', '')
           repo = os.environ.get('REPO', '')
-
           patched_apps = []
+
           for b in builds:
-              fpath = Path('build/release_assets') / b['filename']
-              h = hashlib.sha256(fpath.read_bytes()) if fpath.exists() else None
-              sha256_hash = h.hexdigest() if h else ''
-              vt_permalink = f"https://www.virustotal.com/gui/file/{sha256_hash}" if sha256_hash else ''
-              dl_url = f"https://github.com/{repo}/releases/download/{tag}/{b['filename']}" if tag and repo else ''
-              rel_url = f"https://github.com/{repo}/releases/tag/{tag}" if tag and repo else ''
+              pkg = b['package']
+              ver = b['version']
+              app_name = b.get('app_name') or pkg
+              fname = b['filename']
+              fpath = Path('build/release_assets') / fname
+              if not fpath.exists():
+                  continue
+
+              tag = f"{pkg}-v{ver}"
+              title = f"{app_name} v{ver}"
+              notes = f"Automated MorpheFlow build for `{pkg}` (`v{ver}`, `{b['arch']}`)."
+
+              # Create or update dedicated per-app release (100% Obtainium/Orbit compatible)
+              res = subprocess.run(
+                  ['gh', 'release', 'create', tag, str(fpath), '--title', title, '--notes', notes],
+                  capture_output=True, text=True
+              )
+              if res.returncode != 0:
+                  subprocess.run(['gh', 'release', 'upload', tag, str(fpath), '--clobber'], check=False)
+
+              h = hashlib.sha256(fpath.read_bytes())
+              sha256_hash = h.hexdigest()
+              vt_permalink = f"https://www.virustotal.com/gui/file/{sha256_hash}"
+              dl_url = f"https://github.com/{repo}/releases/download/{tag}/{fname}" if repo else ''
+              rel_url = f"https://github.com/{repo}/releases/tag/{tag}" if repo else ''
+
               patched_apps.append({
-                  'package': b['package'],
-                  'version': b['version'],
+                  'package': pkg,
+                  'version': ver,
                   'arch': b['arch'],
-                  'filename': b['filename'],
+                  'filename': fname,
                   'size_bytes': b['size_bytes'],
                   'sha256': sha256_hash,
                   'vt_permalink': vt_permalink,
@@ -220,6 +218,11 @@ jobs:
                   'release_url': rel_url,
                   'applied_patches': b.get('applied_patches', []),
               })
+
+          cf_url = os.environ.get('CF_WORKER_URL', '').strip()
+          if not cf_url:
+              print("[!] CLOUDFLARE_WORKER_URL not set; skipping webhook report")
+              raise SystemExit(0)
 
           payload = {
               'run_id': os.environ.get('GITHUB_RUN_ID', ''),
@@ -230,12 +233,12 @@ jobs:
               'patched_apps': patched_apps,
           }
 
-          url = os.environ['CF_WORKER_URL'].rstrip('/') + '/api/webhook/report'
+          url = cf_url.rstrip('/') + '/api/webhook/report'
           headers = {'Content-Type': 'application/json', 'User-Agent': 'MorpheFlow-CloudRunner'}
           secret = os.environ.get('WEBHOOK_SECRET', '')
           if secret:
               headers['X-Webhook-Secret'] = secret
           req = urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
           with urllib.request.urlopen(req, timeout=20) as resp:
-              print(f"[✓] Reported {len(patched_apps)} app(s) to Worker: HTTP {resp.status}")
+              print(f"[✓] Reported {len(patched_apps)} per-app release(s) to Worker: HTTP {resp.status}")
           EOF
