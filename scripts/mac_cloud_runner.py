@@ -795,6 +795,8 @@ def install_launchd_agent(poll_interval: int = 30) -> Path:
   <dict>
     <key>PATH</key>
     <string>{path_env}</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>

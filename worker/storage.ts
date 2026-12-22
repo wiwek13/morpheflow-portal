@@ -797,12 +797,16 @@ export class StorageService {
       }
     }
     const oneHourMs = 60 * 60 * 1000;
+    const eligible = queue.filter(
+      (q) =>
+        q.status === 'pending' &&
+        (Number(q.attempts || 0) < 10 || (q.last_attempt_at && now - Number(q.last_attempt_at) > oneHourMs))
+    );
     const next =
-      queue.find(
-        (q) =>
-          q.status === 'pending' &&
-          (Number(q.attempts || 0) < 10 || (q.last_attempt_at && now - Number(q.last_attempt_at) > oneHourMs))
-      ) || null;
+      eligible.find((q) => q.reason === 'manual_trigger' || q.reason === 'manual_batch') ||
+      eligible.find((q) => Number(q.attempts || 0) === 0) ||
+      eligible[0] ||
+      null;
     if (next) {
       next.status = 'in_progress';
       next.claimed_at = now;
