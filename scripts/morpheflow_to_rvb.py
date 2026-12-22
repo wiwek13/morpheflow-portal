@@ -123,7 +123,9 @@ def convert_config(
 
         if len(repos) > 1:
             extra_srcs = [_extract_repo_slug_and_host(str(r))[0] for r in repos]
-            table["patches-source"] = " ".join(extra_srcs)
+            extra_hosts = [_extract_repo_slug_and_host(str(r))[1] for r in repos]
+            table["patches-source"] = _quote_patch_names(extra_srcs)
+            table["patches-source-host"] = _quote_patch_names(extra_hosts)
 
         inc = entry.get("included_patches") or entry.get("include_patches") or []
         exc = entry.get("excluded_patches") or entry.get("exclude_patches") or []
