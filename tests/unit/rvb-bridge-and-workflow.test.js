@@ -70,5 +70,41 @@ test('morpheflow-cloud-builder.yaml: configures cf_solver, rvb signing identity,
   assert.ok(wf.includes('RVB_KEYSTORE_P12='), 'Must export RVB_KEYSTORE_P12');
   assert.ok(wf.includes('scripts/morpheflow_to_rvb.py'), 'Must convert config via morpheflow_to_rvb.py');
   assert.ok(wf.includes('bash scripts/build.sh temp/morpheflow_build.json'), 'Must run rvb scripts/build.sh');
+  assert.ok(wf.includes('scripts/normalize_rvb_outputs.py'), 'Must normalize build.json outputs');
   assert.ok(wf.includes('/api/webhook/report'), 'Must report builds back to Cloudflare Worker');
+});
+
+test('normalize_rvb_outputs.py: maps rvb write_build_info build.json schema into <pkg>_v<ver>_<arch>.apk', () => {
+  const tmpDir = '/tmp/rvb_norm_test';
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  fs.mkdirSync(`${tmpDir}/build`, { recursive: true });
+  const sampleApk = `${tmpDir}/build/youtube-arm64-v8a-v20.14.43-arm64-v8a.apk`;
+  fs.writeFileSync(sampleApk, 'fake-apk-bytes');
+  fs.writeFileSync(`${tmpDir}/build.json`, JSON.stringify({
+    YouTube: {
+      exts: ['arm64-v8a.apk'],
+      name: 'youtube-arm64-v8a',
+      arch: '',
+      arch_token: 'arm64-v8a',
+      file_kind: 'apk',
+      version: '20.14.43',
+      package_name: 'com.google.android.youtube',
+      applied_patches: ['Hide ads', 'SponsorBlock'],
+    },
+  }));
+
+  execFileSync('python3', [
+    'scripts/normalize_rvb_outputs.py',
+    '--build-json', `${tmpDir}/build.json`,
+    '--build-dir', `${tmpDir}/build`,
+    '--out-dir', `${tmpDir}/release_assets`,
+    '--manifest-out', `${tmpDir}/normalized.json`,
+  ]);
+
+  const out = JSON.parse(fs.readFileSync(`${tmpDir}/normalized.json`, 'utf8'));
+  assert.equal(out.length, 1);
+  assert.equal(out[0].package, 'com.google.android.youtube');
+  assert.equal(out[0].filename, 'com.google.android.youtube_v20.14.43_arm64-v8a.apk');
+  assert.ok(fs.existsSync(`${tmpDir}/release_assets/com.google.android.youtube_v20.14.43_arm64-v8a.apk`));
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });

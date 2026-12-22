@@ -155,43 +155,11 @@ jobs:
 
       - name: Normalize APK asset names for Obtainium & Orbit
         run: |
-          mkdir -p build/release_assets
-          python3 - << 'EOF'
-          import json, shutil
-          from pathlib import Path
-
-          build_json = Path('build.json')
-          data = json.loads(build_json.read_text(encoding='utf-8')) if build_json.exists() else {}
-          entries = data if isinstance(data, list) else data.get('builds', list(data.values()))
-          normalized = []
-
-          for item in entries:
-              if not isinstance(item, dict):
-                  continue
-              pkg = item.get('pkg_name') or item.get('pkg') or ''
-              ver = str(item.get('version') or 'latest').lstrip('v')
-              arch = item.get('arch') or 'arm64-v8a'
-              apk_rel = item.get('apk') or item.get('output') or ''
-              src = Path(apk_rel)
-              if not src.exists():
-                  src = Path('build') / src.name
-              if not src.exists() or not pkg:
-                  continue
-              dest_name = f"{pkg}_v{ver}_{arch}.apk"
-              dest = Path('build/release_assets') / dest_name
-              shutil.copy2(src, dest)
-              normalized.append({
-                  'package': pkg,
-                  'version': ver,
-                  'arch': arch,
-                  'filename': dest_name,
-                  'size_bytes': dest.stat().st_size,
-                  'applied_patches': item.get('applied_patches') or [],
-              })
-
-          Path('temp/normalized_builds.json').write_text(json.dumps(normalized, indent=2), encoding='utf-8')
-          print(f"[✓] Prepared {len(normalized)} normalized release asset(s)")
-          EOF
+          python3 scripts/normalize_rvb_outputs.py \
+            --build-json build.json \
+            --build-dir build \
+            --out-dir build/release_assets \
+            --manifest-out temp/normalized_builds.json
 
       - name: Publish GitHub Release
         id: publish_release
