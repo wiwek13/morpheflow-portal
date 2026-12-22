@@ -762,7 +762,11 @@ export class StorageService {
       if (existing) {
         if (item.reason) existing.reason = item.reason;
         if (item.recommended_version) existing.recommended_version = item.recommended_version;
-        if (existing.status === 'failed') existing.status = 'pending';
+        if (existing.status === 'failed' || item.reason === 'manual_trigger' || item.reason === 'manual_batch') {
+          existing.status = 'pending';
+          existing.attempts = 0;
+          existing.last_error = null;
+        }
       } else {
         byPkg.set(pkg, {
           package: pkg,
@@ -792,7 +796,13 @@ export class StorageService {
         q.claimed_at = null;
       }
     }
-    const next = queue.find((q) => q.status === 'pending' && Number(q.attempts || 0) < 10) || null;
+    const oneHourMs = 60 * 60 * 1000;
+    const next =
+      queue.find(
+        (q) =>
+          q.status === 'pending' &&
+          (Number(q.attempts || 0) < 10 || (q.last_attempt_at && now - Number(q.last_attempt_at) > oneHourMs))
+      ) || null;
     if (next) {
       next.status = 'in_progress';
       next.claimed_at = now;

@@ -48,6 +48,11 @@ DEFAULT_APKMIRROR_URLS = {
     "com.google.android.youtube": "https://www.apkmirror.com/apk/google-inc/youtube/",
     "com.google.android.apps.youtube.music": "https://www.apkmirror.com/apk/google-inc/youtube-music/",
     "com.android.chrome": "https://www.apkmirror.com/apk/google-inc/chrome/",
+    "com.google.android.inputmethod.latin": "https://www.apkmirror.com/apk/google-inc/gboard/",
+    "com.truecaller": "https://www.apkmirror.com/apk/true-software-scandinavia-ab/truecaller-caller-id-dialer-block/",
+    "com.chess": "https://www.apkmirror.com/apk/chess-com/chess-play-learn/",
+    "ch.protonvpn.android": "https://www.apkmirror.com/apk/proton-technologies-ag/protonvpn-free-vpn-secure-unlimited/",
+    "com.paget96.batteryguru": "https://www.apkmirror.com/apk/paget96/batteryguru-battery-health/",
 }
 
 DEFAULT_UPTODOWN_URLS = {
@@ -130,7 +135,11 @@ def fetch_mpp_bundle(repo_url: str, workdir: Path, gh_token: str = "") -> Path |
     if host != "github":
         print(f"[!] Skipping non-GitHub patch repo {repo_url} in macOS runner")
         return None
-    rel = github_api_json(f"https://api.github.com/repos/{slug}/releases/latest", token=gh_token)
+    try:
+        rel = github_api_json(f"https://api.github.com/repos/{slug}/releases/latest", token=gh_token)
+    except Exception as exc:
+        print(f"[!] Skipping {slug} (.mpp fetch failed: {exc})")
+        return None
     asset = next(
         (a for a in rel.get("assets", []) if str(a.get("name", "")).endswith(".mpp")),
         None,
@@ -142,7 +151,11 @@ def fetch_mpp_bundle(repo_url: str, workdir: Path, gh_token: str = "") -> Path |
     dest = workdir / f"{safe_slug}__{asset['name']}"
     if not dest.exists():
         print(f"[*] Downloading {slug} -> {asset['name']}...")
-        download_binary(asset["browser_download_url"], dest, token=gh_token)
+        try:
+            download_binary(asset["browser_download_url"], dest, token=gh_token)
+        except Exception as exc:
+            print(f"[!] Skipping {slug} asset download ({exc})")
+            return None
     return dest
 
 
