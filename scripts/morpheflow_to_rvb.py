@@ -164,6 +164,33 @@ def convert_config(
             if src_cfg.get("asset_pattern"):
                 table["github-regex"] = str(src_cfg["asset_pattern"]).strip()
 
+        # Built-in fallback download URLs for official MorpheApp packages & generic APKPure fallback
+        official_dlurls = {
+            "com.reddit.frontpage": {
+                "apkmirror-dlurl": "https://www.apkmirror.com/apk/redditinc/reddit",
+                "apkpure-dlurl": "https://apkpure.com/reddit/com.reddit.frontpage",
+            },
+            "com.google.android.youtube": {
+                "apkmirror-dlurl": "https://www.apkmirror.com/apk/google-inc/youtube",
+                "apkpure-dlurl": "https://apkpure.com/youtube/com.google.android.youtube",
+            },
+            "com.google.android.apps.youtube.music": {
+                "apkmirror-dlurl": "https://www.apkmirror.com/apk/google-inc/youtube-music",
+                "apkpure-dlurl": "https://apkpure.com/youtube-music/com.google.android.apps.youtube.music",
+            },
+            "com.android.chrome": {
+                "apkmirror-dlurl": "https://www.apkmirror.com/apk/google-inc/chrome",
+                "apkpure-dlurl": "https://apkpure.com/google-chrome-fast-secure/com.android.chrome",
+            },
+        }
+        if pkg in official_dlurls:
+            for k, v in official_dlurls[pkg].items():
+                table.setdefault(k, v)
+
+        if not any(k in table for k in ("apkmirror-dlurl", "uptodown-dlurl", "apkpure-dlurl", "apkcombo-dlurl", "github-dlurl")):
+            slug = re.sub(r"[^a-z0-9]+", "-", app_name.lower()).strip("-") or "app"
+            table["apkpure-dlurl"] = f"https://apkpure.com/{slug}/{pkg}"
+
         # Ensure unique table key if multiple variants of same app exist
         key = table_name
         idx = 2
