@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -46,15 +47,14 @@ def _format_patcher_args(options: dict[str, Any]) -> str:
     args: list[str] = []
     for k, v in (options or {}).items():
         key = str(k).strip()
-        if not key:
+        if not key or isinstance(v, (dict, list)) or v is None:
             continue
         if isinstance(v, bool):
             val = "true" if v else "false"
-        elif isinstance(v, (int, float)):
-            val = str(v)
         else:
             val = str(v)
-        args.append(f"-O{key}={val}")
+        flag = f"-O{key}={val}"
+        args.append(shlex.quote(flag) if re.search(r"[^\w.=:/-]", flag) else flag)
     return " ".join(args)
 
 
