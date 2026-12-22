@@ -164,23 +164,31 @@ def convert_config(
             if src_cfg.get("asset_pattern"):
                 table["github-regex"] = str(src_cfg["asset_pattern"]).strip()
 
-        # Built-in fallback download URLs for official MorpheApp packages & generic APKPure fallback
+        # Built-in fallback download URLs for official MorpheApp packages & generic APKPure/APKCombo fallback
         official_dlurls = {
             "com.reddit.frontpage": {
-                "apkmirror-dlurl": "https://www.apkmirror.com/apk/redditinc/reddit",
+                "uptodown-dlurl": "https://reddit-official-app.en.uptodown.com/android",
+                "apkcombo-dlurl": "https://apkcombo.com/reddit/com.reddit.frontpage",
                 "apkpure-dlurl": "https://apkpure.com/reddit/com.reddit.frontpage",
+                "apkmirror-dlurl": "https://www.apkmirror.com/apk/redditinc/reddit",
             },
             "com.google.android.youtube": {
-                "apkmirror-dlurl": "https://www.apkmirror.com/apk/google-inc/youtube",
+                "uptodown-dlurl": "https://youtube.en.uptodown.com/android",
+                "apkcombo-dlurl": "https://apkcombo.com/youtube/com.google.android.youtube",
                 "apkpure-dlurl": "https://apkpure.com/youtube/com.google.android.youtube",
+                "apkmirror-dlurl": "https://www.apkmirror.com/apk/google-inc/youtube",
             },
             "com.google.android.apps.youtube.music": {
-                "apkmirror-dlurl": "https://www.apkmirror.com/apk/google-inc/youtube-music",
+                "uptodown-dlurl": "https://youtube-music.en.uptodown.com/android",
+                "apkcombo-dlurl": "https://apkcombo.com/youtube-music/com.google.android.apps.youtube.music",
                 "apkpure-dlurl": "https://apkpure.com/youtube-music/com.google.android.apps.youtube.music",
+                "apkmirror-dlurl": "https://www.apkmirror.com/apk/google-inc/youtube-music",
             },
             "com.android.chrome": {
-                "apkmirror-dlurl": "https://www.apkmirror.com/apk/google-inc/chrome",
+                "uptodown-dlurl": "https://google-chrome.en.uptodown.com/android",
+                "apkcombo-dlurl": "https://apkcombo.com/google-chrome/com.android.chrome",
                 "apkpure-dlurl": "https://apkpure.com/google-chrome-fast-secure/com.android.chrome",
+                "apkmirror-dlurl": "https://www.apkmirror.com/apk/google-inc/chrome",
             },
         }
         if pkg in official_dlurls:
@@ -189,6 +197,8 @@ def convert_config(
 
         if not any(k in table for k in ("apkmirror-dlurl", "uptodown-dlurl", "apkpure-dlurl", "apkcombo-dlurl", "github-dlurl")):
             slug = re.sub(r"[^a-z0-9]+", "-", app_name.lower()).strip("-") or "app"
+            table["uptodown-dlurl"] = f"https://{slug}.en.uptodown.com/android"
+            table["apkcombo-dlurl"] = f"https://apkcombo.com/{slug}/{pkg}"
             table["apkpure-dlurl"] = f"https://apkpure.com/{slug}/{pkg}"
 
         # Ensure unique table key if multiple variants of same app exist
