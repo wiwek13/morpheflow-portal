@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -101,16 +102,24 @@ def github_api_json(url: str, token: str = "") -> Any:
 
 
 def download_binary(url: str, dest: Path, token: str = "") -> Path:
-    headers = {"User-Agent": USER_AGENT}
+    cmd = [
+        "curl",
+        "-fSL",
+        "--connect-timeout",
+        "15",
+        "--speed-time",
+        "25",
+        "--speed-limit",
+        "1024",
+        "-A",
+        USER_AGENT,
+        "-o",
+        str(dest),
+    ]
     if token and "api.github.com" in url:
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=180) as resp, open(dest, "wb") as f:
-        while True:
-            chunk = resp.read(1048576)
-            if not chunk:
-                break
-            f.write(chunk)
+        cmd.extend(["-H", f"Authorization: Bearer {token}"])
+    cmd.append(url)
+    subprocess.run(cmd, check=True)
     return dest
 
 
@@ -258,7 +267,7 @@ def list_compatible_versions(
     cmd = [java_bin, "-jar", str(cli_jar), "list-patches", "-f", pkg, "--with-versions", "--with-packages"]
     for mpp in mpp_files:
         cmd.extend(["-p", str(mpp)])
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
     if res.returncode != 0:
         return []
     versions: list[str] = []
@@ -494,7 +503,7 @@ def patch_apk_with_morphe(
             cmd.extend(shlex.split(scalar_args))
 
     print(f"[*] Running morphe-desktop patch for {pkg} v{ver}...")
-    proc = subprocess.run(cmd, check=False)
+    proc = subprocess.run(cmd, check=False, timeout=300)
     if proc.returncode != 0 or not out_apk.is_file() or out_apk.stat().st_size == 0:
         raise RuntimeError(f"morphe-desktop failed for {pkg} v{ver} (exit {proc.returncode})")
 
@@ -743,6 +752,20 @@ def run_mac_build(
     return 0 if any(r.get("status") == "success" for r in results) else 1
 
 
+def _heartbeat_loop(worker_url: str, webhook_secret: str, runner_id: str, hostname: str, stop_ev: threading.Event) -> None:
+    url = worker_url.rstrip("/") + "/api/runner/heartbeat"
+    payload = json.dumps({"runner_id": runner_id, "hostname": hostname, "platform": "macos"}).encode("utf-8")
+    headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
+    if webhook_secret:
+        headers["X-Webhook-Secret"] = webhook_secret
+    while not stop_ev.wait(30):
+        try:
+            req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+            urllib.request.urlopen(req, timeout=10).read()
+        except Exception:
+            pass
+
+
 def run_daemon(
     worker_url: str,
     webhook_secret: str,
@@ -760,7 +783,17 @@ def run_daemon(
             if item and item.get("package"):
                 pkg = str(item["package"]).strip()
                 print(f"[*] Claimed queued update: {pkg} (remaining queue: {claim.get('queue_length', 0)})")
-                run_mac_build(pkg, worker_url, webhook_secret, gh_repo, arch_override)
+                stop_ev = threading.Event()
+                hb = threading.Thread(
+                    target=_heartbeat_loop,
+                    args=(worker_url, webhook_secret, runner_id, hostname, stop_ev),
+                    daemon=True,
+                )
+                hb.start()
+                try:
+                    run_mac_build(pkg, worker_url, webhook_secret, gh_repo, arch_override)
+                finally:
+                    stop_ev.set()
                 continue
         except Exception as exc:
             print(f"[!] Daemon poll/build error: {exc}")
