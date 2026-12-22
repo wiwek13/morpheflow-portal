@@ -12,6 +12,16 @@ max_original_packages: null
 max_patched_packages: null
 
 packages:
+  - package: com.google.android.youtube
+    package_name: YouTube
+    repos:
+      - https://github.com/MorpheApp/morphe-patches
+
+  - package: com.google.android.apps.youtube.music
+    package_name: YouTube Music
+    repos:
+      - https://github.com/MorpheApp/morphe-patches
+
   - package: com.reddit.frontpage
     package_name: Reddit
     repos:
@@ -20,6 +30,11 @@ packages:
       - https://github.com/jkennethcarino/adobo
       - https://github.com/Mubelotix/my-morphe-patches
       - https://github.com/Santodan/santodan-patches
+
+  - package: com.android.chrome
+    package_name: Chrome
+    repos:
+      - https://github.com/MorpheApp/morphe-patches
 
   - package: com.truecaller
     package_name: Truecaller
